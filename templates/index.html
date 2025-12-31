@@ -27,6 +27,14 @@
             </div>
         </header>
 
+        <!-- Parking Selector -->
+        <div class="parking-selector">
+            <label for="parkingSelect">Sélectionner un Parking:</label>
+            <select id="parkingSelect">
+                <!-- Options will be populated by JavaScript -->
+            </select>
+        </div>
+
         <!-- Main Dashboard -->
         <main class="dashboard">
             <!-- Stats Cards -->
@@ -93,11 +101,16 @@
                 <h2 class="section-title">🎥 Mode Debug</h2>
                 <div class="debug-actions" style="text-align: center; padding: 20px;">
                     <p style="margin-bottom: 15px; color: #666;">
-                        Le flux vidéo et le tracking en temps réel sont disponibles sur une page dédiée pour optimiser
-                        les performances.
+                        Sélectionnez une caméra pour voir le flux vidéo et le tracking en temps réel.
                     </p>
-                    <a href="/debug" class="btn btn-primary"
-                        style="display: inline-flex; align-items: center; gap: 8px; text-decoration: none;">
+                    <div class="camera-selector">
+                        <label for="cameraSelect">Sélectionner une Caméra:</label>
+                        <select id="cameraSelect">
+                            <!-- Options will be populated by JavaScript -->
+                        </select>
+                    </div>
+                    <a href="#" id="debugLink" class="btn btn-primary"
+                       style="display: inline-flex; align-items: center; gap: 8px; text-decoration: none; margin-top: 15px;">
                         <span>📺</span> Ouvrir le Mode Debug
                     </a>
                 </div>

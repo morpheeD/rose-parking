@@ -30,23 +30,14 @@ socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
 
 # Global instances
 db = Database()
-detector = None
-tracker = None
-camera = None
-processing_thread = None
 running = False
-
-# Video streaming globals
-latest_annotated_frame = None
-frame_lock = threading.Lock()
-last_detections = []
-last_tracked_objects = {}
-last_events = []
-
-# Database decoupling globals
-cached_max_capacity = 100
 event_queue = queue.Queue()
 db_worker_thread = None
+
+# Dictionary to hold all parking/camera processing objects
+# Structure: { parking_id: { 'tracker': VehicleTracker, 'cameras': { camera_id: {...} } } }
+parking_systems = {}
+parking_systems_lock = threading.Lock()
 
 # Load configuration from file
 def load_config():
@@ -74,158 +65,169 @@ def db_worker():
     """Worker thread to handle database operations asynchronously."""
     global running, db
     print("Starting database worker thread...")
-    
+
     while running:
         try:
-            # Get event from queue with timeout
-            try:
-                event_data = event_queue.get(timeout=1.0)
-            except queue.Empty:
-                continue
-            
-            # Log to database
-            event_type = event_data['type']
-            vehicle_id = event_data['vehicle_id']
-            current_count = event_data['count']
-            
-            db.log_event(event_type, vehicle_id, current_count)
+            event_data = event_queue.get(timeout=1.0)
+            db.log_event(
+                event_type=event_data['type'],
+                vehicle_id=event_data['vehicle_id'],
+                current_count=event_data['count'],
+                parking_id=event_data['parking_id']
+            )
             event_queue.task_done()
-            
+        except queue.Empty:
+            continue
         except Exception as e:
             print(f"Error in DB worker: {e}")
             time.sleep(1)
 
-def init_system():
-    """Initialize detection system."""
-    global detector, tracker, camera, running
-    
-    print("Initializing parking management system...")
-    
-    # Get configuration
-    camera_config = CONFIG.get('camera', {})
-    detection_config = CONFIG.get('detection', {})
-    tracking_config = CONFIG.get('tracking', {})
-    simulation_mode = CONFIG.get('simulation_mode', False)
-    
-    # Initialize detector
-    print("Loading YOLO model...")
-    model_name = detection_config.get('model', 'yolov8n.pt')
-    conf_threshold = detection_config.get('confidence_threshold', 0.5)
-    detector = VehicleDetector(model_name=model_name, conf_threshold=conf_threshold)
-    
-    # Initialize camera
-    camera_source = camera_config.get('source', 0)
-    camera_width = camera_config.get('width', 640)
-    camera_height = camera_config.get('height', 480)
-    camera_fps = camera_config.get('fps', 10)
-    
-    if simulation_mode:
-        print("⚠️  SIMULATION MODE ENABLED - No camera required")
-    else:
-        print(f"Starting camera (source: {camera_source})...")
-    
-    camera = Camera(
-        source=camera_source,
-        width=camera_width,
-        height=camera_height,
-        fps=camera_fps,
-        simulation_mode=simulation_mode
-    )
-    camera.start()
-    
-    # Initialize tracker with configuration
-    entry_line_ratio = tracking_config.get('entry_line_ratio', 0.3)
-    exit_line_ratio = tracking_config.get('exit_line_ratio', 0.7)
-    entry_line = int(camera_height * entry_line_ratio)
-    exit_line = int(camera_height * exit_line_ratio)
-    
-    # Get tracking mode and parameters
-    tracking_mode = tracking_config.get('mode', 'line_crossing')
-    max_disappeared = tracking_config.get('max_disappeared_frames', 30)
-    
-    # Perspective 3D parameters
-    size_threshold_entry = tracking_config.get('size_threshold_entry', 5000)
-    size_threshold_exit = tracking_config.get('size_threshold_exit', 2000)
-    size_trend_frames = tracking_config.get('size_trend_frames', 5)
-    size_change_threshold_pct = tracking_config.get('size_change_threshold_pct', 30.0)
-    
-    # Calculate initial count based on occupancy percentage
-    initial_occupancy_pct = CONFIG.get('parking', {}).get('initial_occupancy_percent', 0)
-    
-    # Use cached max capacity
-    global cached_max_capacity
-    cached_max_capacity = db.get_max_capacity()
-    
-    initial_count = int(cached_max_capacity * initial_occupancy_pct / 100)
-    
-    tracker = VehicleTracker(
-        entry_line=entry_line,
-        exit_line=exit_line,
-        max_disappeared=max_disappeared,
-        tracking_mode=tracking_mode,
-        size_threshold_entry=size_threshold_entry,
-        size_threshold_exit=size_threshold_exit,
-        size_trend_frames=size_trend_frames,
-        size_change_threshold_pct=size_change_threshold_pct,
-        initial_count=initial_count
-    )
-    
-    print(f"✓ Tracking mode: {tracking_mode}")
-    print("✓ System initialized successfully!")
-    running = True
+def process_camera_frames(detector, tracker, camera, parking_id, camera_id):
+    """Main processing loop for a single camera (runs in thread)."""
+    global running, parking_systems, parking_systems_lock, event_queue
 
-def process_frames():
-    """Main processing loop (runs in thread)."""
-    global detector, tracker, camera, running
-    global latest_annotated_frame, last_detections, last_tracked_objects, last_events
-    
     while running:
         try:
-            # Get frame from camera
             frame = camera.get_frame()
             if frame is None:
                 time.sleep(0.1)
                 continue
-            
-            # Detect vehicles
+
             detections = detector.detect(frame)
-            
-            # Update tracker
             tracked_objects, events = tracker.update(detections)
-            
-            # Store for video annotation
-            last_detections = detections
-            last_tracked_objects = tracked_objects
-            last_events = events.copy() if events else []
-            
-            # Create annotated frame for debug video
-            annotated_frame = annotate_frame(frame.copy(), detections, tracked_objects, events)
-            with frame_lock:
-                latest_annotated_frame = annotated_frame
-            
-            # Process events (entry/exit)
+
+            # Annotate frame for video stream
+            annotated_frame = annotate_frame(frame.copy(), detections, tracked_objects, events, tracker)
+            with parking_systems_lock:
+                if parking_id in parking_systems and camera_id in parking_systems[parking_id]['cameras']:
+                    parking_systems[parking_id]['cameras'][camera_id]['latest_annotated_frame'] = annotated_frame
+
+            # Process events
             for event in events:
-                event_type = event['type']
-                vehicle_id = event['vehicle_id']
-                current_count = event['count']
-                
-                # Log to database asynchronously
+                event['parking_id'] = parking_id
                 event_queue.put(event)
                 
-                # Emit to web clients
-                stats = get_current_stats()
-                socketio.emit('parking_update', stats, namespace='/')
+                stats = get_current_stats(parking_id)
+                if stats:
+                    # TODO: Use a parking-specific namespace, e.g., /parking/{parking_id}
+                    socketio.emit('parking_update', stats, namespace='/')
                 
-                print(f"Event: {event_type.upper()} - Vehicle ID: {vehicle_id} - Current count: {current_count}")
-            
-            # Small delay to prevent CPU overload
+                print(f"Event: {event['type'].upper()} | Parking: {parking_id} | Cam: {camera_id} | Vehicle: {event['vehicle_id']} | P-Count: {event['count']}")
+
             time.sleep(0.05)
-            
         except Exception as e:
-            print(f"Error in processing loop: {e}")
+            print(f"Error in processing loop for camera {camera_id} (Parking {parking_id}): {e}")
+            import traceback
+            traceback.print_exc()
             time.sleep(1)
 
-def annotate_frame(frame, detections, tracked_objects, events):
+
+def initialize_parkings():
+    """Initialize all parkings and cameras from the database."""
+    global running, parking_systems, parking_systems_lock, db_worker_thread
+    print("Initializing parking management systems...")
+
+    detection_config = CONFIG.get('detection', {})
+    tracking_config = CONFIG.get('tracking', {})
+    camera_default_config = CONFIG.get('camera', {})
+    simulation_mode = CONFIG.get('simulation_mode', False)
+
+    # 1. Initialize a single shared detector
+    print("Loading shared YOLO model...")
+    model_name = detection_config.get('model', 'yolov8n.pt')
+    conf_threshold = detection_config.get('confidence_threshold', 0.5)
+    detector = VehicleDetector(model_name=model_name, conf_threshold=conf_threshold)
+
+    # 2. Get all parkings from DB
+    parkings = db.get_parkings()
+    if not parkings:
+        print("\n" + "="*60)
+        print("!! WARNING: No parkings found in the database.")
+        print("!! Please add a parking and cameras using a management script.")
+        print("="*60 + "\n")
+        return
+
+    for parking in parkings:
+        parking_id = parking['id']
+        print(f"\n--- Initializing Parking ID: {parking_id} ({parking['name']}) ---")
+
+        with parking_systems_lock:
+            parking_systems[parking_id] = {
+                'name': parking['name'],
+                'max_capacity': parking['max_capacity'],
+                'tracker': None,
+                'cameras': {}
+            }
+
+        # 3. Initialize a tracker for the parking (shared by its cameras)
+        # TODO: Tracking configuration (lines, etc.) should be per-camera in the DB.
+        camera_height = camera_default_config.get('height', 480)
+        entry_line = int(camera_height * tracking_config.get('entry_line_ratio', 0.3))
+        exit_line = int(camera_height * tracking_config.get('exit_line_ratio', 0.7))
+
+        initial_occupancy_pct = CONFIG.get('parking', {}).get('initial_occupancy_percent', 0)
+        initial_count = int(parking['max_capacity'] * initial_occupancy_pct / 100)
+
+        tracker = VehicleTracker(
+            entry_line=entry_line, exit_line=exit_line,
+            max_disappeared=tracking_config.get('max_disappeared_frames', 30),
+            initial_count=initial_count
+        )
+        with parking_systems_lock:
+            parking_systems[parking_id]['tracker'] = tracker
+
+        # 4. Get and initialize cameras for this parking
+        cameras = db.get_cameras_for_parking(parking_id)
+        if not cameras:
+            print(f"WARNING: No cameras found for parking '{parking['name']}'.")
+            continue
+
+        for cam_config in cameras:
+            camera_id = cam_config['id']
+            camera_source_str = cam_config['source']
+
+            try:
+                camera_source = int(camera_source_str)
+            except (ValueError, TypeError):
+                camera_source = camera_source_str
+
+            print(f"  -> Starting camera ID: {camera_id} ({cam_config['name']}) at source: {camera_source}")
+
+            # TODO: Camera resolution should be per-camera in the DB.
+            camera_instance = Camera(
+                source=camera_source,
+                width=camera_default_config.get('width', 640),
+                height=camera_default_config.get('height', 480),
+                fps=camera_default_config.get('fps', 10),
+                simulation_mode=simulation_mode
+            )
+            camera_instance.start()
+
+            # 5. Start a processing thread for the camera
+            thread = threading.Thread(
+                target=process_camera_frames,
+                args=(detector, tracker, camera_instance, parking_id, camera_id),
+                daemon=True
+            )
+            thread.start()
+
+            with parking_systems_lock:
+                parking_systems[parking_id]['cameras'][camera_id] = {
+                    'name': cam_config['name'],
+                    'instance': camera_instance,
+                    'thread': thread,
+                    'latest_annotated_frame': None
+                }
+
+    running = True
+
+    # Start the single DB worker thread
+    db_worker_thread = threading.Thread(target=db_worker, daemon=True)
+    db_worker_thread.start()
+
+    print("\n✓ All parking systems initialized successfully!")
+
+def annotate_frame(frame, detections, tracked_objects, events, tracker):
     """
     Annotate frame with detection boxes, IDs, and events.
     
@@ -308,191 +310,201 @@ def annotate_frame(frame, detections, tracked_objects, events):
     
     return output
 
-def get_current_stats():
-    """Get current parking statistics."""
-    # Use cached capacity to avoid DB read
-    max_capacity = cached_max_capacity
-    tracker_stats = tracker.get_stats()
-    current_count = tracker_stats['current_count']
-    
-    occupied = current_count
-    available = max(0, max_capacity - occupied)
-    occupancy_percent = (occupied / max_capacity * 100) if max_capacity > 0 else 0
-    
-    return {
-        'max_capacity': max_capacity,
-        'occupied': occupied,
-        'available': available,
-        'occupancy_percent': round(occupancy_percent, 1),
-        'total_entries': tracker_stats['total_entries'],
-        'total_exits': tracker_stats['total_exits'],
-        'timestamp': datetime.now().isoformat()
-    }
+def get_current_stats(parking_id):
+    """Get current parking statistics for a specific parking."""
+    with parking_systems_lock:
+        if parking_id not in parking_systems:
+            return None
 
-# REST API Routes
+        parking = parking_systems[parking_id]
+        tracker = parking.get('tracker')
+        max_capacity = parking.get('max_capacity', 0)
 
+        if not tracker:
+            return None
+
+        tracker_stats = tracker.get_stats()
+        current_count = tracker_stats['current_count']
+
+        occupied = current_count
+        available = max(0, max_capacity - occupied)
+        occupancy_percent = (occupied / max_capacity * 100) if max_capacity > 0 else 0
+
+        return {
+            'parking_id': parking_id,
+            'max_capacity': max_capacity,
+            'occupied': occupied,
+            'available': available,
+            'occupancy_percent': round(occupancy_percent, 1),
+            'total_entries': tracker_stats['total_entries'],
+            'total_exits': tracker_stats['total_exits'],
+            'timestamp': datetime.now().isoformat()
+        }
+
+# --- Main Routes ---
 @app.route('/')
 def index():
-    """Serve main page."""
+    """Serve the main dashboard page."""
     return render_template('index.html')
 
 @app.route('/debug')
 def debug_page():
-    """Serve debug page with video stream."""
+    """Serve the debug page with video stream."""
     return render_template('debug.html')
 
-@app.route('/api/stats', methods=['GET'])
-def api_stats():
-    """Get current parking statistics."""
-    stats = get_current_stats()
-    return jsonify(stats)
+# --- API Routes ---
+@app.route('/api/parkings', methods=['GET'])
+def api_get_parkings():
+    """Get a list of all configured parkings."""
+    parkings = db.get_parkings()
+    return jsonify(parkings)
 
-@app.route('/api/config', methods=['GET'])
-def api_get_config():
-    """Get current configuration."""
-    return jsonify({
-        'max_capacity': db.get_max_capacity()
-    })
+@app.route('/api/parkings/<int:parking_id>/stats', methods=['GET'])
+def api_get_parking_stats(parking_id):
+    """Get current statistics for a specific parking."""
+    stats = get_current_stats(parking_id)
+    if stats:
+        return jsonify(stats)
+    return jsonify({'error': 'Parking not found or not initialized'}), 404
 
-@app.route('/api/config', methods=['POST'])
-def api_set_config():
-    """Update configuration."""
+@app.route('/api/parkings/<int:parking_id>/config', methods=['GET'])
+def api_get_parking_config(parking_id):
+    # In this new model, max_capacity is the main config.
+    # It's already in the parking_systems dict.
+    with parking_systems_lock:
+        if parking_id in parking_systems:
+            return jsonify({
+                'max_capacity': parking_systems[parking_id]['max_capacity']
+            })
+    return jsonify({'error': 'Parking not found'}), 404
+
+@app.route('/api/parkings/<int:parking_id>/config', methods=['POST'])
+def api_set_parking_config(parking_id):
     data = request.get_json()
+    if 'max_capacity' not in data:
+        return jsonify({'error': 'max_capacity is required'}), 400
+
+    max_capacity = int(data['max_capacity'])
+    if max_capacity < 1:
+        return jsonify({'error': 'max_capacity must be at least 1'}), 400
     
-    if 'max_capacity' in data:
-        max_capacity = int(data['max_capacity'])
-        if max_capacity < 1:
-            return jsonify({'error': 'Max capacity must be at least 1'}), 400
-        
-        db.set_max_capacity(max_capacity)
-        
-        # Update cache
-        global cached_max_capacity
-        cached_max_capacity = max_capacity
-        
-        # Emit update to all clients
-        stats = get_current_stats()
+    # Update in the database to persist the change
+    db.update_parking_capacity(parking_id, max_capacity)
+    
+    # Update in the live running system
+    with parking_systems_lock:
+        if parking_id in parking_systems:
+            parking_systems[parking_id]['max_capacity'] = max_capacity
+    
+    stats = get_current_stats(parking_id)
+    if stats:
         socketio.emit('parking_update', stats, namespace='/')
-        
-        return jsonify({'success': True, 'max_capacity': max_capacity})
-    
-    return jsonify({'error': 'No valid configuration provided'}), 400
 
-@app.route('/api/reset', methods=['POST'])
-def api_reset_count():
-    """Reset current vehicle count to 0."""
-    tracker.reset_count()
-    
-    stats = get_current_stats()
-    socketio.emit('parking_update', stats, namespace='/')
-    
-    return jsonify({'success': True, 'message': 'Count reset to 0'})
+    return jsonify({'success': True, 'max_capacity': max_capacity})
 
-def generate_video_stream():
-    """Generate MJPEG stream from annotated frames."""
-    global latest_annotated_frame, frame_lock
-    
+
+@app.route('/api/parkings/<int:parking_id>/reset', methods=['POST'])
+def api_reset_parking_count(parking_id):
+    """Reset the vehicle count for a specific parking."""
+    with parking_systems_lock:
+        if parking_id in parking_systems and parking_systems[parking_id]['tracker']:
+            parking_systems[parking_id]['tracker'].reset_count()
+            stats = get_current_stats(parking_id)
+            if stats:
+                socketio.emit('parking_update', stats, namespace='/')
+            return jsonify({'success': True, 'message': f'Count for parking {parking_id} reset.'})
+    return jsonify({'error': 'Parking not found'}), 404
+
+@app.route('/api/parkings/<int:parking_id>/cameras', methods=['GET'])
+def api_get_parking_cameras(parking_id):
+    """Get all cameras for a specific parking."""
+    cameras = db.get_cameras_for_parking(parking_id)
+    return jsonify(cameras)
+
+# --- Video Streaming ---
+def generate_video_stream_for_camera(parking_id, camera_id):
+    """Generate MJPEG stream from a specific camera's annotated frames."""
+    print(f"Starting video stream for Parking {parking_id}, Camera {camera_id}")
     while True:
         try:
-            with frame_lock:
-                if latest_annotated_frame is not None:
-                    frame = latest_annotated_frame.copy()
-                else:
-                    # Create a placeholder frame if no frame available
-                    frame = np.zeros((480, 640, 3), dtype=np.uint8)
-                    cv2.putText(frame, "En attente de video...", (150, 240),
-                              cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
-            
-            # Encode frame as JPEG
-            ret, buffer = cv2.imencode('.jpg', frame)
-            if not ret:
-                continue
-            
-            frame_bytes = buffer.tobytes()
-            
-            # Yield frame in MJPEG format
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-            
+            frame = None
+            with parking_systems_lock:
+                if parking_id in parking_systems and camera_id in parking_systems[parking_id]['cameras']:
+                    frame = parking_systems[parking_id]['cameras'][camera_id].get('latest_annotated_frame')
+
+            if frame is not None:
+                ret, buffer = cv2.imencode('.jpg', frame)
+                if ret:
+                    frame_bytes = buffer.tobytes()
+                    yield (b'--frame\r\n'
+                           b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+            else:
+                # Placeholder if no frame is available
+                placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
+                cv2.putText(placeholder, "En attente de video...", (150, 240),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+                ret, buffer = cv2.imencode('.jpg', placeholder)
+                if ret:
+                    yield (b'--frame\r\n'
+                           b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+
             time.sleep(0.033)  # ~30 FPS
-            
+
         except GeneratorExit:
-            # Client disconnected
-            print("Client disconnected from video stream")
+            print(f"Client disconnected from video stream for camera {camera_id}.")
             break
         except Exception as e:
-            # Handle broken pipe or other errors
-            if "Broken pipe" in str(e) or "Connection reset" in str(e):
-                print("Video stream connection closed")
-                break
-            print(f"Error generating video stream: {e}")
-            time.sleep(0.1)
+            print(f"Error in video stream for camera {camera_id}: {e}")
+            break
+
 
 @app.route('/video_feed')
 def video_feed():
-    """Video streaming route."""
-    return Response(generate_video_stream(),
-                   mimetype='multipart/x-mixed-replace; boundary=frame')
+    """Video streaming route that requires parking and camera IDs."""
+    parking_id = request.args.get('parking_id', type=int)
+    camera_id = request.args.get('camera_id', type=int)
 
-@app.route('/api/events', methods=['GET'])
-def api_events():
-    """Get recent events."""
-    limit = request.args.get('limit', 100, type=int)
-    events = db.get_recent_events(limit)
-    return jsonify(events)
+    if parking_id is None or camera_id is None:
+        return "Error: parking_id and camera_id are required.", 400
 
-# WebSocket Events
+    return Response(generate_video_stream_for_camera(parking_id, camera_id),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
 
+
+# --- WebSocket Events ---
 @socketio.on('connect')
 def handle_connect():
-    """Handle client connection."""
-    print('Client connected')
-    # Send current stats to newly connected client
-    stats = get_current_stats()
-    emit('parking_update', stats)
+    """Handle a client connection."""
+    print(f'Client connected: {request.sid}')
 
 @socketio.on('disconnect')
 def handle_disconnect():
-    """Handle client disconnection."""
-    print('Client disconnected')
+    """Handle a client disconnection."""
+    print(f'Client disconnected: {request.sid}')
 
 @socketio.on('request_update')
-def handle_request_update():
-    """Handle manual update request from client."""
-    stats = get_current_stats()
-    emit('parking_update', stats)
-
-def start_processing():
-    """Start the processing thread."""
-    processing_thread = threading.Thread(target=process_frames, daemon=True)
-    processing_thread.start()
-    
-    # Start DB worker thread
-    global db_worker_thread
-    db_worker_thread = threading.Thread(target=db_worker, daemon=True)
-    db_worker_thread.start()
+def handle_request_update(data):
+    """Handle a manual update request from a client for a specific parking."""
+    parking_id = data.get('parking_id')
+    if parking_id:
+        stats = get_current_stats(parking_id)
+        if stats:
+            emit('parking_update', stats)
 
 if __name__ == '__main__':
     try:
-        # Initialize system
-        init_system()
+        initialize_parkings()
         
-        # Start processing thread
-        start_processing()
-        
-        # Get server configuration
         server_config = CONFIG.get('server', {})
         host = server_config.get('host', '0.0.0.0')
         port = server_config.get('port', 5000)
         debug = server_config.get('debug', False)
         
-        # Run Flask app
         print("\n" + "="*60)
         print("🚗 PARKING MANAGEMENT SYSTEM STARTED")
         print("="*60)
         print(f"Platform: {DETECTED_PLATFORM}")
         print(f"Web interface: http://{host if host != '0.0.0.0' else 'localhost'}:{port}")
-        print(f"Max capacity: {cached_max_capacity} spaces")
         if CONFIG.get('simulation_mode', False):
             print("Mode: SIMULATION (no camera)")
         print("="*60 + "\n")
@@ -502,11 +514,13 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         print("\nShutting down...")
         running = False
-        if camera:
-            camera.stop()
+        # Gracefully stop all camera threads
+        with parking_systems_lock:
+            for parking_id, system in parking_systems.items():
+                for cam_id, cam_data in system['cameras'].items():
+                    if cam_data['instance']:
+                        cam_data['instance'].stop()
     except Exception as e:
         print(f"Error starting application: {e}")
         import traceback
         traceback.print_exc()
-        if camera:
-            camera.stop()

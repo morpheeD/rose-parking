@@ -1,6 +1,6 @@
 /**
  * Parking Management System - Frontend Application
- * Handles real-time updates via WebSocket and user interactions
+ * Handles multiple parkings, real-time updates via WebSocket, and user interactions.
  */
 
 // Socket.IO connection
@@ -8,6 +8,11 @@ const socket = io();
 
 // DOM Elements
 const elements = {
+    // Parking selection
+    parkingSelect: document.getElementById('parkingSelect'),
+    cameraSelect: document.getElementById('cameraSelect'),
+
+    // Stats
     occupiedCount: document.getElementById('occupiedCount'),
     availableCount: document.getElementById('availableCount'),
     maxCapacity: document.getElementById('maxCapacity'),
@@ -16,55 +21,36 @@ const elements = {
     occupancyStatus: document.getElementById('occupancyStatus'),
     totalEntries: document.getElementById('totalEntries'),
     totalExits: document.getElementById('totalExits'),
+
+    // Meta
     lastUpdate: document.getElementById('lastUpdate'),
     connectionStatus: document.getElementById('connectionStatus'),
+    dashboardTitle: document.querySelector('.header h1.title'),
+
+    // Forms & Actions
     configForm: document.getElementById('configForm'),
     maxCapacityInput: document.getElementById('maxCapacityInput'),
-    resetBtn: document.getElementById('resetBtn')
+    resetBtn: document.getElementById('resetBtn'),
+    debugLink: document.getElementById('debugLink')
 };
 
 // State
-let currentStats = null;
-let previousStats = null;
-let pollInterval = null;
+const state = {
+    parkings: [],
+    selectedParkingId: null,
+    selectedCameraId: null
+};
 
 /**
- * Poll for changes every 5 seconds
- * Only reload page if entry/exit counts have changed
+ * Initialize the application
  */
-function startPolling() {
-    pollInterval = setInterval(async () => {
-        try {
-            const response = await fetch('/api/stats');
-            const newStats = await response.json();
-
-            // Compare with previous stats
-            if (previousStats &&
-                (newStats.total_entries !== previousStats.total_entries ||
-                    newStats.total_exits !== previousStats.total_exits)) {
-                // There was a change, reload the page
-                console.log('Parking event detected, reloading page...');
-                location.reload();
-            }
-
-            previousStats = newStats;
-        } catch (error) {
-            console.error('Error polling stats:', error);
-        }
-    }, 5000); // 5 seconds
-}
-
-/**
- * Initialize application
- */
-function init() {
+async function init() {
     setupEventListeners();
-    loadInitialData();
-    startPolling(); // Start monitoring for changes
+    await loadParkings();
 }
 
 /**
- * Setup event listeners
+ * Setup all event listeners
  */
 function setupEventListeners() {
     // Socket events
@@ -72,196 +58,211 @@ function setupEventListeners() {
     socket.on('disconnect', handleDisconnect);
     socket.on('parking_update', handleParkingUpdate);
 
-    // Form submission
+    // User interactions
+    elements.parkingSelect.addEventListener('change', handleParkingSelectionChange);
+    elements.cameraSelect.addEventListener('change', handleCameraSelectionChange);
     elements.configForm.addEventListener('submit', handleConfigSubmit);
-
-    // Reset button
     elements.resetBtn.addEventListener('click', handleReset);
 }
 
 /**
- * Handle socket connection
+ * Fetch all parkings and populate the selector
  */
-function handleConnect() {
-    console.log('Connected to server');
-    updateConnectionStatus(true);
-    socket.emit('request_update');
+async function loadParkings() {
+    try {
+        const response = await fetch('/api/parkings');
+        if (!response.ok) throw new Error('Failed to fetch parkings');
+
+        state.parkings = await response.json();
+
+        const select = elements.parkingSelect;
+        select.innerHTML = ''; // Clear existing options
+
+        if (state.parkings.length === 0) {
+            select.innerHTML = '<option>Aucun parking trouvé</option>';
+            // Hide dashboard elements
+            document.querySelector('.dashboard').style.display = 'none';
+            return;
+        }
+
+        state.parkings.forEach(parking => {
+            const option = document.createElement('option');
+            option.value = parking.id;
+            option.textContent = parking.name;
+            select.appendChild(option);
+        });
+
+        // Load data for the first parking by default
+        state.selectedParkingId = state.parkings[0].id;
+        await loadParkingData(state.selectedParkingId);
+
+    } catch (error) {
+        console.error('Error loading parkings:', error);
+        elements.parkingSelect.innerHTML = '<option>Erreur de chargement</option>';
+    }
 }
 
 /**
- * Handle socket disconnection
+ * Load all data for a specific parking
+ * @param {number} parkingId - The ID of the parking to load
+ */
+async function loadParkingData(parkingId) {
+    state.selectedParkingId = parkingId;
+    console.log(`Loading data for parking ID: ${parkingId}`);
+
+    try {
+        // Fetch stats, config, and cameras concurrently
+        const [statsRes, configRes, camerasRes] = await Promise.all([
+            fetch(`/api/parkings/${parkingId}/stats`),
+            fetch(`/api/parkings/${parkingId}/config`),
+            fetch(`/api/parkings/${parkingId}/cameras`)
+        ]);
+
+        if (!statsRes.ok || !configRes.ok || !camerasRes.ok) {
+            throw new Error('Failed to load parking data');
+        }
+
+        const stats = await statsRes.json();
+        const config = await configRes.json();
+        const cameras = await camerasRes.json();
+
+        // Update UI with the new data
+        updateDashboardTitle();
+        handleParkingUpdate(stats);
+        elements.maxCapacityInput.value = config.max_capacity;
+        populateCameraSelector(cameras);
+
+    } catch (error) {
+        console.error(`Error loading data for parking ${parkingId}:`, error);
+    }
+}
+
+/**
+ * Populate the camera selector for the current parking
+ * @param {Array} cameras - List of camera objects
+ */
+function populateCameraSelector(cameras) {
+    const select = elements.cameraSelect;
+    select.innerHTML = ''; // Clear existing
+
+    if (cameras.length === 0) {
+        select.innerHTML = '<option>Aucune caméra</option>';
+        state.selectedCameraId = null;
+    } else {
+        cameras.forEach(camera => {
+            const option = document.createElement('option');
+            option.value = camera.id;
+            option.textContent = camera.name;
+            select.appendChild(option);
+        });
+        state.selectedCameraId = cameras[0].id;
+    }
+    updateDebugLink();
+}
+
+/**
+ * Update the href for the debug link based on selections
+ */
+function updateDebugLink() {
+    if (state.selectedParkingId && state.selectedCameraId) {
+        elements.debugLink.href = `/debug?parking_id=${state.selectedParkingId}&camera_id=${state.selectedCameraId}`;
+        elements.debugLink.classList.remove('disabled');
+    } else {
+        elements.debugLink.href = '#';
+        elements.debugLink.classList.add('disabled');
+    }
+}
+
+/**
+ * Handle a change in the selected parking
+ */
+function handleParkingSelectionChange(event) {
+    const newParkingId = parseInt(event.target.value, 10);
+    if (newParkingId !== state.selectedParkingId) {
+        loadParkingData(newParkingId);
+    }
+}
+
+/**
+ * Handle a change in the selected camera
+ */
+function handleCameraSelectionChange(event) {
+    state.selectedCameraId = parseInt(event.target.value, 10);
+    updateDebugLink();
+}
+
+
+// --- WebSocket and UI Update Handlers ---
+
+/**
+ * Handle WebSocket connection event
+ */
+function handleConnect() {
+    console.log('Connected to server via WebSocket');
+    updateConnectionStatus(true);
+    // Request an update for the current parking
+    if (state.selectedParkingId) {
+        socket.emit('request_update', { parking_id: state.selectedParkingId });
+    }
+}
+
+/**
+ * Handle WebSocket disconnection event
  */
 function handleDisconnect() {
-    console.log('Disconnected from server');
+    console.warn('Disconnected from server');
     updateConnectionStatus(false);
 }
 
 /**
- * Update connection status indicator
- */
-function updateConnectionStatus(connected) {
-    const statusDot = elements.connectionStatus.querySelector('.status-dot');
-    const statusText = elements.connectionStatus.querySelector('.status-text');
-
-    if (connected) {
-        statusDot.classList.add('connected');
-        statusText.textContent = 'Connecté';
-    } else {
-        statusDot.classList.remove('connected');
-        statusText.textContent = 'Déconnecté';
-    }
-}
-
-/**
- * Load initial data from API
- */
-async function loadInitialData() {
-    try {
-        const response = await fetch('/api/stats');
-        const data = await response.json();
-        handleParkingUpdate(data);
-
-        // Load config
-        const configResponse = await fetch('/api/config');
-        const configData = await configResponse.json();
-        elements.maxCapacityInput.value = configData.max_capacity;
-    } catch (error) {
-        console.error('Error loading initial data:', error);
-    }
-}
-
-/**
- * Handle parking update from WebSocket
+ * Handle a `parking_update` event from WebSocket
+ * @param {object} data - The stats object from the server
  */
 function handleParkingUpdate(data) {
-    console.log('Parking update:', data);
-    currentStats = data;
+    // Only update the UI if the event is for the currently selected parking
+    if (data.parking_id !== state.selectedParkingId) {
+        return;
+    }
+
+    console.log(`Received update for parking ${data.parking_id}:`, data);
 
     // Update stats with animation
     updateStatValue(elements.occupiedCount, data.occupied);
     updateStatValue(elements.availableCount, data.available);
     updateStatValue(elements.maxCapacity, data.max_capacity);
     updateStatValue(elements.occupancyPercent, data.occupancy_percent + '%');
-
-    // Update totals
     updateStatValue(elements.totalEntries, data.total_entries);
     updateStatValue(elements.totalExits, data.total_exits);
-
-    // Update occupancy bar
     updateOccupancyBar(data.occupancy_percent);
-
-    // Update status message
     updateStatusMessage(data.occupancy_percent, data.available);
-
-    // Update timestamp
     updateTimestamp(data.timestamp);
 }
 
-/**
- * Update stat value with animation
- */
-function updateStatValue(element, newValue) {
-    if (element.textContent !== String(newValue)) {
-        element.classList.add('updating');
-        element.textContent = newValue;
 
-        setTimeout(() => {
-            element.classList.remove('updating');
-        }, 500);
-    }
-}
-
-/**
- * Update occupancy bar
- */
-function updateOccupancyBar(percent) {
-    const fill = elements.occupancyFill;
-
-    // Update width
-    fill.style.width = percent + '%';
-
-    // Update color based on occupancy level
-    fill.classList.remove('warning', 'danger');
-
-    if (percent >= 90) {
-        fill.classList.add('danger');
-    } else if (percent >= 70) {
-        fill.classList.add('warning');
-    }
-}
-
-/**
- * Update status message
- */
-function updateStatusMessage(percent, available) {
-    const statusContainer = elements.occupancyStatus;
-    const indicator = statusContainer.querySelector('.status-indicator');
-    const message = statusContainer.querySelector('.status-message');
-
-    // Remove existing classes
-    indicator.classList.remove('warning', 'danger');
-
-    // Update based on occupancy
-    if (percent >= 90) {
-        indicator.classList.add('danger');
-        message.textContent = `Parking presque plein ! Seulement ${available} place(s) disponible(s)`;
-    } else if (percent >= 70) {
-        indicator.classList.add('warning');
-        message.textContent = `Occupation élevée - ${available} place(s) disponible(s)`;
-    } else if (percent > 0) {
-        message.textContent = `Occupation normale - ${available} place(s) disponible(s)`;
-    } else {
-        message.textContent = 'Parking vide';
-    }
-}
-
-/**
- * Update timestamp
- */
-function updateTimestamp(isoString) {
-    const date = new Date(isoString);
-    const formatted = date.toLocaleString('fr-FR', {
-        day: '2-digit',
-        month: '2-digit',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit'
-    });
-    elements.lastUpdate.textContent = formatted;
-}
+// --- Action Handlers (Forms, Buttons) ---
 
 /**
  * Handle config form submission
  */
 async function handleConfigSubmit(e) {
     e.preventDefault();
+    const parkingId = state.selectedParkingId;
+    if (!parkingId) return;
 
     const maxCapacity = parseInt(elements.maxCapacityInput.value);
-
-    if (maxCapacity < 1) {
-        alert('La capacité doit être au moins 1');
+    if (isNaN(maxCapacity) || maxCapacity < 1) {
+        alert('La capacité doit être un nombre valide (au moins 1)');
         return;
     }
 
     try {
-        const response = await fetch('/api/config', {
+        const response = await fetch(`/api/parkings/${parkingId}/config`, {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                max_capacity: maxCapacity
-            })
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ max_capacity: maxCapacity })
         });
-
         const data = await response.json();
-
-        if (data.success) {
-            showNotification('Configuration mise à jour avec succès', 'success');
-        } else {
-            showNotification('Erreur lors de la mise à jour', 'error');
-        }
+        showNotification(data.success ? 'Configuration mise à jour' : 'Erreur de mise à jour', data.success ? 'success' : 'error');
     } catch (error) {
         console.error('Error updating config:', error);
         showNotification('Erreur de connexion', 'error');
@@ -272,37 +273,86 @@ async function handleConfigSubmit(e) {
  * Handle reset button click
  */
 async function handleReset() {
-    if (!confirm('Êtes-vous sûr de vouloir réinitialiser le compteur à 0 ?')) {
+    const parkingId = state.selectedParkingId;
+    if (!parkingId) return;
+
+    if (!confirm(`Êtes-vous sûr de vouloir réinitialiser le compteur pour le parking sélectionné ?`)) {
         return;
     }
 
     try {
-        const response = await fetch('/api/reset', {
-            method: 'POST'
-        });
-
+        const response = await fetch(`/api/parkings/${parkingId}/reset`, { method: 'POST' });
         const data = await response.json();
-
-        if (data.success) {
-            showNotification('Compteur réinitialisé', 'success');
-        } else {
-            showNotification('Erreur lors de la réinitialisation', 'error');
-        }
+        showNotification(data.success ? 'Compteur réinitialisé' : 'Erreur de réinitialisation', data.success ? 'success' : 'error');
     } catch (error) {
         console.error('Error resetting count:', error);
         showNotification('Erreur de connexion', 'error');
     }
 }
 
-/**
- * Show notification (simple alert for now, can be enhanced)
- */
-function showNotification(message, type) {
-    // Simple implementation - can be enhanced with a toast library
-    alert(message);
+
+// --- UI Helper Functions ---
+
+function updateDashboardTitle() {
+    const selectedParking = state.parkings.find(p => p.id === state.selectedParkingId);
+    if (selectedParking) {
+        elements.dashboardTitle.innerHTML = `<span class="icon">🚗</span> ${selectedParking.name}`;
+    }
 }
 
-// Initialize app when DOM is ready
+function updateConnectionStatus(connected) {
+    const { statusDot, statusText } = {
+        statusDot: elements.connectionStatus.querySelector('.status-dot'),
+        statusText: elements.connectionStatus.querySelector('.status-text')
+    };
+    statusDot.classList.toggle('connected', connected);
+    statusText.textContent = connected ? 'Connecté' : 'Déconnecté';
+}
+
+function updateStatValue(element, newValue) {
+    if (element.textContent !== String(newValue)) {
+        element.classList.add('updating');
+        element.textContent = newValue;
+        setTimeout(() => element.classList.remove('updating'), 500);
+    }
+}
+
+function updateOccupancyBar(percent) {
+    const fill = elements.occupancyFill;
+    fill.style.width = percent + '%';
+    fill.classList.remove('warning', 'danger');
+    if (percent >= 90) fill.classList.add('danger');
+    else if (percent >= 70) fill.classList.add('warning');
+}
+
+function updateStatusMessage(percent, available) {
+    const { indicator, message } = {
+        indicator: elements.occupancyStatus.querySelector('.status-indicator'),
+        message: elements.occupancyStatus.querySelector('.status-message')
+    };
+    indicator.classList.remove('warning', 'danger');
+    if (percent >= 90) {
+        indicator.classList.add('danger');
+        message.textContent = `Parking presque plein ! Seulement ${available} place(s) restante(s).`;
+    } else if (percent >= 70) {
+        indicator.classList.add('warning');
+        message.textContent = `Occupation élevée - ${available} place(s) disponible(s).`;
+    } else {
+        message.textContent = `Occupation normale - ${available} place(s) disponible(s).`;
+    }
+}
+
+function updateTimestamp(isoString) {
+    const date = new Date(isoString);
+    elements.lastUpdate.textContent = date.toLocaleString('fr-FR', { timeStyle: 'medium' });
+}
+
+function showNotification(message, type = 'info') {
+    // A simple alert, can be replaced with a more sophisticated toast notification library
+    alert(`[${type.toUpperCase()}] ${message}`);
+}
+
+// --- App Entry Point ---
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);
 } else {
