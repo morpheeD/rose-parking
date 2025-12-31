@@ -61,8 +61,25 @@
         </div>
 
         <div class="video-wrapper">
-            <img src="/video_feed" alt="Flux vidéo en direct" class="debug-video">
+            <img id="videoFeed" alt="Flux vidéo en direct" class="debug-video">
         </div>
+
+        <script>
+            document.addEventListener('DOMContentLoaded', function () {
+                const urlParams = new URLSearchParams(window.location.search);
+                const parkingId = urlParams.get('parking_id');
+                const cameraId = urlParams.get('camera_id');
+
+                if (parkingId && cameraId) {
+                    const videoFeed = document.getElementById('videoFeed');
+                    videoFeed.src = `/video_feed?parking_id=${parkingId}&camera_id=${cameraId}`;
+                } else {
+                    // Handle case where IDs are not provided
+                    const videoWrapper = document.querySelector('.video-wrapper');
+                    videoWrapper.innerHTML = '<p style="color: white; text-align: center; padding: 20px;">ID de parking ou de caméra manquant.</p>';
+                }
+            });
+        </script>
 
         <div class="video-legend"
             style="margin-top: 20px; background: white; padding: 20px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.05);">

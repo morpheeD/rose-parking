@@ -1,0 +1,37 @@
+/app/app.py:6: DeprecationWarning:
+Eventlet is deprecated. It is currently being maintained in bugfix mode, and
+we strongly recommend against using it for new projects.
+
+If you are already using Eventlet, we recommend migrating to a different
+framework.  For more detail see
+https://eventlet.readthedocs.io/en/latest/asyncio/migration.html
+
+  import eventlet
+[ WARN:0@6.176] global cap_v4l.cpp:913 open VIDEOIO(V4L2:/dev/video0): can't open camera by index
+[ERROR:0@6.176] global obsensor_uvc_stream_channel.cpp:158 getStreamChannelGroup Camera index out of range
+Traceback (most recent call last):
+  File "/app/app.py", line 496, in <module>
+    initialize_parkings()
+  File "/app/app.py", line 204, in initialize_parkings
+    camera_instance.start()
+  File "/app/camera.py", line 89, in start
+    raise RuntimeError(f"Failed to open camera source: {self.source}")
+RuntimeError: Failed to open camera source: 0
+
+============================================================
+PLATFORM DETECTION
+============================================================
+Platform: linux
+System: Linux
+Machine: x86_64
+Processor: x86_64
+Python_version: 3.12.12
+============================================================
+
+Initializing parking management systems...
+Loading shared YOLO model...
+
+--- Initializing Parking ID: 1 (Parking Principal) ---
+  -> Starting camera ID: 1 (Entrée Nord) at source: 0
+Opening camera source: 0
+Error starting application: Failed to open camera source: 0
